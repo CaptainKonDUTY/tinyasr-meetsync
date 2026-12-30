@@ -255,7 +255,10 @@ pub unsafe extern "C" fn tinylid_detect(
     1
 }
 
-/// Whisper log-mel (n_mels x 3000, channel-major) of the first 30 s, for running Ear-style models.
+/// Whisper log-mel (80 x 3000, channel-major) of the first 30 s, for running Ear-style models.
+/// -1 when the model's mel count is not 80: the C buffer is fixed at 80 * 3000 floats
+/// (tinylid.h), while the loader takes models with 1..=1024 mels, so copying
+/// `log_mel_30s` unchecked would write past (or short of) the caller's buffer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_log_mel(h: *const Handle, audio: *const f32, n: usize, sample_rate: u32, out: *mut f32) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
@@ -265,6 +268,9 @@ pub unsafe extern "C" fn tinylid_log_mel(h: *const Handle, audio: *const f32, n:
     let audio = unsafe { core::slice::from_raw_parts(audio, n) };
     let audio = crate::lid::resample(crate::lid::first_30s(audio, sample_rate), sample_rate, crate::lid::SAMPLE_RATE);
     let mel = h.model.log_mel_30s(&audio);
+    if !log_mel_fits(mel.len()) {
+        return -1;
+    }
     unsafe { core::slice::from_raw_parts_mut(out, mel.len()) }.copy_from_slice(&mel);
     0
 }
@@ -291,4 +297,26 @@ pub unsafe extern "C" fn tinylid_dealloc(p: *mut u8, len: usize) {
 #[cfg(target_arch = "wasm32")]
 fn layout(len: usize) -> Option<core::alloc::Layout> {
     core::alloc::Layout::from_size_align(len.max(1), 16).ok()
+}
+
+/// Floats in the fixed C log-mel buffer: 80 mels x 3000 frames (tinylid.h).
+const LOG_MEL_FLOATS: usize = 80 * 3000;
+
+/// Whether a log-mel of `mel_len` floats fits that buffer exactly.
+fn log_mel_fits(mel_len: usize) -> bool {
+    mel_len == LOG_MEL_FLOATS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_mel_fits;
+
+    /// Only an 80-mel model fits the C log-mel buffer; another mel count must be refused,
+    /// not copied past (128 mels) or short of (40 mels) the caller's 80 * 3000 floats.
+    #[test]
+    fn log_mel_buffer_is_exactly_80_mels() {
+        assert!(log_mel_fits(80 * 3000));
+        assert!(!log_mel_fits(128 * 3000));
+        assert!(!log_mel_fits(40 * 3000));
+    }
 }

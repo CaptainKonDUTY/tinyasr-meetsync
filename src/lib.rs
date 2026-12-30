@@ -249,7 +249,58 @@ impl Models {
     /// P(the speaker has finished) at the end of `turn` (the audio since the last sentence end, with the pause); None
     /// without the head or for a turn too short to decode.
     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
+        if !self.asr.has_head() {
+            return None;
+        }
         self.asr.full_head(turn, lang).1
+    }
+
+    /// Direct full-context decode of a pre-segmented utterance WITHOUT running Silero VAD.
+    /// Zero-pads with `session::LEAD` frames before and `session::TAIL` samples after so tightly trimmed
+    /// segments do not clip the opening or closing syllables; timestamps are shifted back to the caller's audio.
+    pub fn decode_pcm(
+        &self,
+        lang: &str,
+        pcm: &[f32],
+        beam: usize,
+        phrases: &[&str],
+        context_score: f32,
+    ) -> Result<Vec<Word>, String> {
+        let lang_idx = self.one_lang(lang)?;
+        if pcm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let beam = beam.max(1);
+        let lead_samples = session::LEAD * session::FR as usize;
+        let lead_sec = (session::LEAD as i64 * session::FR) as f64 / session::SR as f64;
+        let mut padded = Vec::with_capacity(lead_samples + pcm.len() + session::TAIL);
+        padded.resize(lead_samples, 0.0);
+        padded.extend_from_slice(pcm);
+        padded.resize(padded.len() + session::TAIL, 0.0);
+        let ctx_graph = if phrases.is_empty() {
+            None
+        } else {
+            self.asr.build_context_phrases(lang_idx, phrases, context_score)
+        };
+        Ok(self.with_threads(|| {
+            let tk = self.asr.full(&padded, lang_idx, beam, false, ctx_graph.as_ref());
+            let mut ws = text::words(&self.asr.pieces, &tk, -lead_sec);
+            if !ws.is_empty() {
+                ws[0].w = text::cap(&ws[0].w);
+            }
+            let ws = text::balance_quotes(ws);
+            let ws = text::units(ws, self.asr.langs[lang_idx].units);
+            let sp = text::spans(&ws, 0.0, |_| None);
+            ws.into_iter()
+                .zip(sp)
+                .map(|(w, (start, end))| Word {
+                    text: text::show_quotes(w.w, &self.asr.langs[lang_idx]),
+                    start,
+                    end,
+                    join: w.join,
+                })
+                .collect()
+        }))
     }
 }
 

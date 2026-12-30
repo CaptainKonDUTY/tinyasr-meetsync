@@ -16,7 +16,7 @@ use crate::model::Token;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F64Ext;
-use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, spans, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, since, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Event, Models, Options, Word};
 
@@ -39,10 +39,14 @@ const ONSET: usize = 5;
 const HEARD: usize = 10;
 /// Audio a re-decode must have heard after a sentence end it writes before that sentence is frozen (s).
 const SURE: f64 = 1.5;
+/// Small timing skew allowed for the first word after a committed sentence.
+const CUT_SKEW: f64 = 0.25;
 /// Re-decoded length that forces a cut at the longest pause.
 pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
+/// Silence before first speech: lead frames a decode is given.
+pub(crate) const LEAD: usize = 13;
 
 pub struct Session<'m> {
     m: &'m Models,
@@ -203,7 +207,7 @@ impl<'m> Session<'m> {
         }
         self.finished = true;
         if !self.skip_stream {
-            self.stream.finish();
+            self.stoks.extend(self.stream.finish());
         }
         self.redecode(true);
         self.close_last();
@@ -351,6 +355,14 @@ impl<'m> Session<'m> {
         if b * FR - self.open0 < SR / 5 {
             return;
         }
+        // Don't decode an empty pause as another sentence (including at finish); a stream word keeps short speech VAD missed.
+        if !self.spoke && self.open.is_empty() && !self.stream_words().iter().any(|w| {
+            w.t >= self.open0 as f64 / SR as f64 && w.w.chars().any(char::is_alphanumeric)
+        }) {
+            self.full_dirty = false;
+            self.ntok = self.stoks.len();
+            return;
+        }
         let (x, map) = {
             let (fr, v) = self.frames(a, b);
             compress(fr, v, a)
@@ -377,13 +389,20 @@ impl<'m> Session<'m> {
         }
         let mult = if self.skip_stream { 1.5 } else if self.opt.low_cpu { 3.0 } else { 2.0 };
         self.gap = mult * secs * SR as f64;
-        // output frames are 40 ms = one input frame: back to the original timeline
-        let tk: Vec<Token> = tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect();
+        // output frames are 40 ms = one input frame: back to the original timeline (clamped >= 0 before u32 cast)
+        let tk: Vec<Token> = tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)].max(0) as u32, ..*t }).collect();
         let all = words(&self.m.asr.pieces, &tk, 0.0);
         let prev = core::mem::take(&mut self.open);
-        // the left context's own words are dropped
+        // the left context's own words are dropped; unspaced phrases crossing the cut are split (#47), and words slightly before cut are kept unless just frozen (#54)
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
-        let mut open: Vec<W> = all.into_iter().filter(|w| w.t >= o0).collect();
+        let mut open: Vec<W> = Vec::new();
+        for w in all {
+            if keep_open_word(&w, o0, &self.last_frozen) {
+                open.push(w);
+            } else {
+                open.extend(since(alloc::vec![w], o0));
+            }
+        }
         // a re-decode never takes away words that two in a row wrote: if it wrote fewer words than the last one, those
         // before its first word stay. A word only one of them wrote goes: over the first moments of a sound the model
         // often guesses words nobody said, and the next re-decode, hearing more, writes others. One that writes nothing at
@@ -450,19 +469,18 @@ impl<'m> Session<'m> {
         // audio shows to go on; the open text is on screen either way)
         if let Some(j) = (0..ws.len().saturating_sub(1)).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
             let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE;
-            if !heard || !self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
+            if heard && self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
+                let cut = at(j);
+                self.freeze(j + 1, cut, SR);
                 return;
             }
-            let cut = at(j);
-            self.freeze(j + 1, cut, SR);
-            return;
+            // Unconfirmed sentence end: fall through to CAP check so unbounded audio cannot stall.
         }
-        // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
+        // No confirmed dot: when the re-decoded audio passes CAP, cut at the longest pause (else penultimate word).
         if self.dec_len > CAP && ws.len() > 1 {
-            if let Some(j) = longest_pause(ws) {
-                let cut = at(j);
-                self.freeze(j + 1, cut, CTX);
-            }
+            let j = longest_pause(ws).unwrap_or(ws.len() - 2);
+            let cut = at(j);
+            self.freeze(j + 1, cut, CTX);
         }
     }
 
@@ -649,12 +667,17 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
         }
         i = j;
     }
-    let mut x = Vec::with_capacity(keep.len() * FR as usize + TAIL);
+    let lead = keep.iter().position(|&k| voiced(k)).unwrap_or(keep.len());
+    let pad = if lead < keep.len() { LEAD.saturating_sub(lead) } else { 0 };
+    let mut x = Vec::with_capacity((pad + keep.len()) * FR as usize + TAIL);
+    x.resize(pad * FR as usize, 0.0);
     for &k in &keep {
         x.extend_from_slice(&fr[k * FR as usize..(k + 1) * FR as usize]);
     }
     x.resize(x.len() + TAIL, 0.0);
-    (x, keep.into_iter().map(|k| a + k as i64).collect())
+    let start = a + keep.first().copied().unwrap_or(0) as i64 - pad as i64;
+    let map = (start..start + pad as i64).map(|f| f.max(0)).chain(keep.into_iter().map(|k| a + k as i64)).collect();
+    (x, map)
 }
 
 /// Index j of the longest gap between word j and j + 1.
@@ -684,10 +707,42 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
 }
 
 
+fn keep_open_word(w: &W, cut: f64, last_frozen: &[(f64, String)]) -> bool {
+    w.t >= cut
+        || (w.t >= cut - CUT_SKEW && !last_frozen.iter().any(|(_, f)| *f == norm(&w.w)))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::LangInfo;
+
+    #[test]
+    fn compress_lead_pad() {
+        let fr = vec![0.0; 24 * FR as usize];
+        let mut v = vec![false; 24];
+        v[2..].fill(true);
+        let (x, map) = compress(&fr, &v, 100);
+        assert_eq!(x.len(), (11 + 24) * FR as usize + TAIL);
+        assert_eq!(map.len(), 11 + 24);
+        assert_eq!(map[LEAD], 102);
+        // When a == 0, padded map frames clamp to >= 0 instead of going negative and wrapping on `as u32`.
+        let (x0, map0) = compress(&fr, &v, 0);
+        assert_eq!(x0.len(), (11 + 24) * FR as usize + TAIL);
+        assert_eq!(map0.len(), 11 + 24);
+        assert!(map0.iter().all(|&f| f >= 0), "map entries must be non-negative: {map0:?}");
+        assert_eq!(map0[LEAD], 2);
+        let mut v = vec![false; 24];
+        v[20..].fill(true);
+        let (x, map) = compress(&fr, &v, 100);
+        assert_eq!(x.len(), 24 * FR as usize + TAIL);
+        assert_eq!(map[0], 100);
+        let v = vec![false; 24];
+        let (x, map) = compress(&fr, &v, 100);
+        assert_eq!(x.len(), 24 * FR as usize + TAIL);
+        assert_eq!(map.len(), 24);
+    }
 
     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
     /// Khmer is never closed.
@@ -705,5 +760,28 @@ mod tests {
         for w in ["ទៅ", "ទៅ។"] {
             assert!(!open_end(w, &km), "{w}");
         }
+    }
+
+    fn sample_word(w: &str, t: f64) -> W {
+        W {
+            w: w.into(),
+            t,
+            te: t,
+            ..W::default()
+        }
+    }
+
+    #[test]
+    fn keeps_first_word_slightly_before_sentence_cut() {
+        let frozen = vec![(5.0, norm("sentence."))];
+        assert!(keep_open_word(&sample_word("Am", 5.08), 5.10, &frozen));
+        assert!(keep_open_word(&sample_word("next", 5.10), 5.10, &frozen));
+        assert!(!keep_open_word(&sample_word("old", 4.80), 5.10, &frozen));
+    }
+
+    #[test]
+    fn does_not_reintroduce_recent_frozen_word() {
+        let frozen = vec![(5.0, norm("Am"))];
+        assert!(!keep_open_word(&sample_word("Am", 5.08), 5.10, &frozen));
     }
 }

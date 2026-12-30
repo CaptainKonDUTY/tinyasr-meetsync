@@ -125,7 +125,7 @@ impl Data<'_> {
             Data::F32(v) => v,
             Data::Int(q) => {
                 let n = dims[0];
-                let k: usize = dims[1..].iter().product();
+                let k = dim_prod(&dims[1..]).unwrap_or(0);
                 let mut out = Vec::with_capacity(n * k);
                 for r in 0..n {
                     for c in 0..k {
@@ -167,6 +167,11 @@ const TRUNCATED: &str = "model file: truncated";
 const BAD: &str = "model file: corrupted tensor header";
 const MISSING: &str = "model file: a tensor is missing (corrupted or wrong version?)";
 pub(crate) const SHAPE: &str = "model file: a tensor has an unexpected shape (corrupted or wrong version?)";
+
+/// Product of trailing tensor dims, `None` when it overflows `usize` (e.g. `[0, u32::MAX, u32::MAX, ...]`).
+pub(crate) fn dim_prod(d: &[usize]) -> Option<usize> {
+    d.iter().try_fold(1usize, |a, &x| a.checked_mul(x))
+}
 const SETTING: &str = "model file: a setting is missing or out of range (corrupted or wrong version?)";
 
 enum Cursor<'a> {
@@ -419,7 +424,7 @@ impl<'a> Tensors<'a> {
     pub(crate) fn conv_linear(&mut self, k: &str, cout: usize, cin: usize) -> R<Linear> {
         let kk = 9 * cin;
         let (d, data) = self.take(&crate::compat::cat2(k, ".weight"))?;
-        if d.first() != Some(&cout) || d[1..].iter().product::<usize>() != kk {
+        if d.first() != Some(&cout) || dim_prod(&d[1..]) != Some(kk) {
             return Err(SHAPE);
         }
         let b = Some(self.vec(&crate::compat::cat2(k, ".bias"), cout)?);
@@ -442,7 +447,7 @@ impl<'a> Tensors<'a> {
     fn linear_named(&mut self, name: &str, bias: Option<&str>, n: Option<usize>, kk: usize) -> R<Linear> {
         let (d, data) = self.take(name)?;
         let rows = *d.first().ok_or(SHAPE)?;
-        let cols: usize = d[1..].iter().product();
+        let cols = dim_prod(&d[1..]).ok_or(SHAPE)?;
         if rows == 0 || n.is_some_and(|n| n != rows) || cols != kk || kk == 0 {
             return Err(SHAPE);
         }
@@ -1303,14 +1308,22 @@ impl IhCache {
 /// Most zero-duration tokens on one frame in TDT greedy before it is forced on (the server scorer's max_sym).
 const TDT_MAX_SYM: usize = 5;
 
-/// One beam-search hypothesis: decoder state, total log-probability, tokens, context graph state.
+/// One beam-search hypothesis: decoder state, acoustic log-probability, non-acoustic bonus, tokens, context state.
 #[derive(Clone)]
 pub struct Hyp {
     dec: Decoding,
     logp: f32,
+    aux: f32,      // non-acoustic beam bonuses (e.g. ContextGraph)
     toks: Vec<Token>,
     pending: bool, // TDT beam: the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
     ctx: u16,      // Aho-Corasick context biasing state (0 when unused)
+}
+
+impl Hyp {
+    #[inline]
+    fn total(&self) -> f32 {
+        self.logp + self.aux
+    }
 }
 
 struct DecConv2 {
@@ -1344,12 +1357,14 @@ pub struct Model {
     pub left: usize,
     pub chunk: usize,
     pub pieces: Vec<String>,
+    blocks: (u32, u32), // token ids: shared count, per-language count
     /// The languages, in the model's order (its lang_embed rows and output blocks).
     pub langs: Vec<LangInfo>,
     /// VAD speech hysteresis thresholds: speech starts above `vad_on` and ends at or below `vad_off` (TZF7: "vad_on" /
     /// "vad_off" text settings; default 0.5 / 0.35).
     pub vad_on: f32,
     pub vad_off: f32,
+    fb: Fbank,
 }
 
 /// A language of the model: its code and how its text is written, all from the model file (TZF3: "lang.K" = code,
@@ -1591,7 +1606,7 @@ impl Model {
         // front end: im2col weights stay PyTorch (cout, cin*9); `out` takes (f, c) instead of (c, f)
         let (od, odata) = w.take("encoder_embed.out.weight")?;
         let ok = FW * C3;
-        if od.first() != Some(&d0) || od[1..].iter().product::<usize>() != ok {
+        if od.first() != Some(&d0) || dim_prod(&od[1..]) != Some(ok) {
             return Err(SHAPE);
         }
         // column f * C3 + c reads PyTorch's c * FW + f
@@ -1628,7 +1643,7 @@ impl Model {
         let lang_vec = (0..n).map(|k| le[k * d0..(k + 1) * d0].to_vec()).collect();
         // decoder: embedding (vocabulary x dec_dim, dec_dim in groups of 4) and its convolution over `context` tokens
         let (dd, demb) = w.take("decoder.embedding.weight")?;
-        let dec_dim: usize = dd.get(1..).map_or(0, |r| r.iter().product());
+        let dec_dim = dd.get(1..).and_then(dim_prod).unwrap_or(0);
         if dd.len() < 2 || dec_dim == 0 || dec_dim % 4 != 0 || dd[0] == 0 {
             return Err(SHAPE);
         }
@@ -1698,7 +1713,7 @@ impl Model {
         let jdim = enc.n();
         let (jd, jdata) = w.take("joiner.output_linear.weight")?;
         let vocab = jd.first().copied().unwrap_or(0);
-        if vocab == 0 || jd[1..].iter().product::<usize>() != jdim || shared + size == 0 || shared + n * size > vocab || vocab > dd[0] {
+        if vocab == 0 || dim_prod(&jd[1..]) != Some(jdim) || shared + size == 0 || shared + n * size > vocab || vocab > dd[0] {
             return Err(SHAPE);
         }
         // int8 rows stay int8 (multiplied in f32: `QuantF`)
@@ -1785,9 +1800,11 @@ impl Model {
             left,
             chunk,
             pieces: core::mem::take(&mut w.pieces),
+            blocks: (shared, size),
             langs,
             vad_on,
             vad_off,
+            fb: Fbank::new(),
         })
     }
 
@@ -1989,6 +2006,17 @@ impl Model {
         h
     }
 
+    fn joint_rows_into(&self, ep: &[f32], i: usize, hyps: &[Hyp], h: &mut Vec<f32>) {
+        let jd = self.joiner.enc.n();
+        h.clear();
+        h.resize(hyps.len() * jd, 0.0);
+        let e = &ep[i * jd..(i + 1) * jd];
+        for (hi, hy) in hyps.iter().enumerate() {
+            let hr = &mut h[hi * jd..(hi + 1) * jd];
+            crate::kernels::vector(#[inline(always)] || hr.iter_mut().zip(e).zip(&hy.dec.out).for_each(|((v, e), o)| *v = tanh(e + o)));
+        }
+    }
+
     /// Emit `id`: extend the history, advance the LSTM, recompute the decoder output.
     fn advance(&self, dec: &mut Decoding, id: u32) {
         dec.ctx.push(id);
@@ -2123,14 +2151,20 @@ impl Model {
 
     /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
     pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
-        let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
+        crate::context::ContextGraph::from_sources(&self.pieces, &self.spelling(lang)?, sources, score)
     }
 
     /// Build a per-language context biasing graph from explicit hotword phrases.
     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
+        crate::context::ContextGraph::from_phrases(&self.pieces, &self.spelling(lang)?, phrases, score)
+    }
+
+    /// Token ids a language spells words in: its own block (+ shared) first, then all it may write.
+    fn spelling(&self, lang: usize) -> Option<[Vec<u32>; 2]> {
         let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
+        let (shared, size) = self.blocks;
+        let own = ids.iter().copied().filter(|&id| id < shared || id >= shared + lang as u32 * size).collect();
+        Some([own, ids.clone()])
     }
 
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the
@@ -2152,29 +2186,45 @@ impl Model {
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
-        let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1); // (score, hyp, output index, token logp)
+        let mut cand: Vec<(f32, usize, usize, f32, f32)> = Vec::with_capacity(beam + 1); // (rank, hyp, output index, raw token logp, aux_delta)
         let mut pend: Vec<u32> = Vec::with_capacity(beam);
+        let mut hrows: Vec<f32> = Vec::with_capacity(beam * self.joiner.enc.n());
+        let mut order: Vec<usize> = Vec::with_capacity(beam);
+        let max_aux = if ctx.is_some() { f32::INFINITY } else { 0.0 };
         for i in 0..t {
             cand.clear();
             let nh = hyps.len();
-            let hrows = self.joint_rows(&ep, i, &hyps.iter().map(|h| &h.dec).collect::<Vec<_>>());
+            self.joint_rows_into(&ep, i, hyps, &mut hrows);
             let lg = out.apply(&hrows, nh);
             let vn = lg.len() / nh;
-            for (hi, hy) in hyps.iter().enumerate() {
+            order.clear();
+            order.extend(0..nh);
+            order.sort_unstable_by(|&a, &b| hyps[b].total().total_cmp(&hyps[a].total()));
+            for &hi in &order {
+                let hy = &hyps[hi];
+                let base_rank = hy.total();
+                if cand.len() == beam && base_rank + max_aux < cand.last().unwrap().0 - 1e-4 {
+                    continue;
+                }
                 let logit = &lg[hi * vn..(hi + 1) * vn];
-                let m = logit.iter().cloned().fold(f32::MIN, f32::max);
+                let m = logit.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let lse = crate::kernels::log_sum_exp(logit, m);
+                let cutoff = if cand.len() == beam {
+                    (cand.last().unwrap().0 - base_rank - max_aux) + lse - 1e-4
+                } else {
+                    f32::NEG_INFINITY
+                };
                 for (k, &v) in logit.iter().enumerate() {
-                    let mut score = hy.logp + v - lse;
-                    if let Some(cg) = ctx {
-                        let id = ids[k];
-                        if id != 0 {
-                            score += cg.delta(hy.ctx, id);
-                        }
+                    if v < cutoff {
+                        continue;
                     }
+                    let id = ids[k];
+                    let lp = v - lse;
+                    let aux_d = if id != 0 { ctx.map_or(0.0, |cg| cg.delta(hy.ctx, id)) } else { 0.0 };
+                    let score = base_rank + lp + aux_d;
                     if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
                         let pos = cand.iter().position(|c| score.total_cmp(&c.0).is_gt()).unwrap_or(cand.len());
-                        cand.insert(pos, (score, hi, k, v - lse));
+                        cand.insert(pos, (score, hi, k, lp, aux_d));
                         if cand.len() > beam {
                             cand.pop();
                         }
@@ -2183,10 +2233,11 @@ impl Model {
             }
             let n = cand.len();
             let mut next: Vec<Hyp> = Vec::with_capacity(n);
-            for &(score, hi, k, lp) in &cand {
+            for &(_score, hi, k, lp, aux_d) in &cand {
                 let id = ids[k];
                 let mut hy = hyps[hi].clone();
-                hy.logp = score;
+                hy.logp += lp;
+                hy.aux += aux_d;
                 if id != 0 {
                     if let Some(cg) = ctx {
                         hy.ctx = cg.step(hy.ctx, id).0;
@@ -2197,6 +2248,9 @@ impl Model {
                 if let Some(o) = next.iter_mut().find(|o| o.toks.len() == hy.toks.len() && o.toks.iter().zip(&hy.toks).all(|(a, b)| a.id == b.id)) {
                     let (a, b) = (o.logp.max(hy.logp), o.logp.min(hy.logp));
                     o.logp = a + (1.0 + exp(b - a)).ln();
+                    if hy.aux > o.aux {
+                        o.aux = hy.aux;
+                    }
                 } else {
                     next.push(hy);
                 }
@@ -2222,17 +2276,20 @@ impl Model {
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
         let lsm_into = |v: &[f32], dst: &mut Vec<f32>| {
-            let m = v.iter().cloned().fold(f32::MIN, f32::max);
+            let m = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let lse = crate::kernels::log_sum_exp(v, m);
             dst.clear();
             dst.extend(v.iter().map(|x| x - lse));
         };
         let same = |a: &Hyp, b: &Hyp| a.toks.len() == b.toks.len() && a.toks.iter().zip(&b.toks).all(|(x, y)| x.id == y.id);
-        // merge `hy` into `list` (log-add on equal text)
+        // merge `hy` into `list` (log-add pure acoustic logp on equal text)
         let push = |list: &mut Vec<Hyp>, hy: Hyp| {
             if let Some(o) = list.iter_mut().find(|o| same(o, &hy)) {
                 let (a, b) = (o.logp.max(hy.logp), o.logp.min(hy.logp));
                 o.logp = a + (1.0 + exp(b - a)).ln();
+                if hy.aux > o.aux {
+                    o.aux = hy.aux;
+                }
             } else {
                 list.push(hy);
             }
@@ -2245,8 +2302,8 @@ impl Model {
         let mut lt: Vec<f32> = Vec::new();
         let mut ld: Vec<f32> = Vec::new();
         let mut pend: Vec<u32> = Vec::with_capacity(beam);
-        let mut top: Vec<(f32, usize)> = Vec::with_capacity(beam + 1);
-        let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(beam + 1);
+        let mut top: Vec<(f32, usize, f32)> = Vec::with_capacity(beam + 2);
+        let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1);
         buckets[0] = self.start_beam(lang);
         for i in 0..t {
             let mut cur = core::mem::take(&mut buckets[i]);
@@ -2258,7 +2315,7 @@ impl Model {
                 for j in 0..keep {
                     let mut best = j;
                     for m in j + 1..cur.len() {
-                        if cur[m].logp.total_cmp(&cur[best].logp).is_gt() {
+                        if cur[m].total().total_cmp(&cur[best].total()).is_gt() {
                             best = m;
                         }
                     }
@@ -2280,44 +2337,44 @@ impl Model {
                 for (hi, hy) in cur.iter().enumerate() {
                     lsm_into(&lgall[hi * vn..(hi + 1) * vn], &mut lt);
                     lsm_into(&ldall[hi * dn..(hi + 1) * dn], &mut ld);
-                    // this hypothesis' best `beam` (token, duration) pairs
-                    let kk = beam.min(lt.len());
+                    // Reserve beam + 1 slots so blank cannot starve non-blank tokens.
+                    let kk = (beam + 1).min(lt.len());
                     top.clear();
                     for (idx, &val) in lt.iter().enumerate() {
-                        let biased = if let Some(cg) = ctx {
-                            let id = ids[idx];
-                            if id != 0 { val + cg.delta(hy.ctx, id) } else { val }
-                        } else {
-                            val
-                        };
-                        if top.len() < kk || biased > top.last().unwrap().0 {
-                            let pos = top.iter().position(|&(v, _)| biased > v).unwrap_or(top.len());
-                            top.insert(pos, (biased, idx));
+                        let id = ids[idx];
+                        let ctx_d = if id != 0 { ctx.map_or(0.0, |cg| cg.delta(hy.ctx, id)) } else { 0.0 };
+                        let biased = val + ctx_d;
+                        if top.len() < kk || biased.total_cmp(&top.last().unwrap().0).is_gt() {
+                            let pos = top.iter().position(|&(v, _, _)| biased.total_cmp(&v).is_gt()).unwrap_or(top.len());
+                            top.insert(pos, (biased, idx, ctx_d));
                             if top.len() > kk {
                                 top.pop();
                             }
                         }
                     }
                     cand.clear();
-                    for &(biased, k) in &top {
+                    let base_rank = hy.total();
+                    for &(_biased, k, ctx_d) in &top {
+                        let id = ids[k];
                         for (d, &l) in ld.iter().enumerate() {
-                            if ids[k] == 0 && d == 0 {
+                            if id == 0 && d == 0 {
                                 continue;
                             }
-                            let score = hy.logp + biased + l;
+                            let score = base_rank + lt[k] + l + ctx_d;
                             if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
                                 let pos = cand.iter().position(|c| score.total_cmp(&c.0).is_gt()).unwrap_or(cand.len());
-                                cand.insert(pos, (score, k, d));
+                                cand.insert(pos, (score, k, d, ctx_d));
                                 if cand.len() > beam {
                                     cand.pop();
                                 }
                             }
                         }
                     }
-                    for &(score, k, d) in &cand {
+                    for &(_score, k, d, aux_d) in &cand {
                         let id = ids[k];
                         let mut nh = hy.clone();
-                        nh.logp = score;
+                        nh.logp += lt[k] + ld[d];
+                        nh.aux += aux_d;
                         if id != 0 {
                             if let Some(cg) = ctx {
                                 nh.ctx = cg.step(nh.ctx, id).0;
@@ -2347,18 +2404,22 @@ impl Model {
         }
         if let Some(cg) = ctx {
             for h in &mut done {
-                h.logp += cg.finalize(h.ctx);
+                h.aux += cg.finalize(h.ctx);
             }
+        }
+        if done.is_empty() && t > 0 {
+            let mut dec = Decoding::new(self, lang);
+            return self.greedy_tdt(dur, enc, t, lang, &mut dec, 0);
         }
         Model::best(&done)
     }
 
     fn start_beam(&self, lang: usize) -> Vec<Hyp> {
-        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false, ctx: 0 }]
+        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, aux: 0.0, toks: Vec::new(), pending: false, ctx: 0 }]
     }
 
     fn best(hyps: &[Hyp]) -> Vec<Token> {
-        hyps.iter().max_by(|a, b| a.logp.total_cmp(&b.logp)).map(|h| h.toks.clone()).unwrap_or_default()
+        hyps.iter().max_by(|a, b| a.total().total_cmp(&b.total())).map(|h| h.toks.clone()).unwrap_or_default()
     }
 
     /// TDT greedy (tdt_decode.py): after a token or blank the frame pointer moves on by the predicted duration (a blank
@@ -2420,7 +2481,7 @@ impl Model {
         if t < 16 {
             return None;
         }
-        let feats = Fbank::new().frames(audio, 0, t);
+        let feats = self.fb.frames(audio, 0, t);
         Some(self.encode_full(&feats, t, lang))
     }
 
@@ -2435,10 +2496,14 @@ impl Model {
                 self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
                 if let Some(cg) = ctx {
                     for h in &mut hyps {
-                        h.logp += cg.finalize(h.ctx);
+                        h.aux += cg.finalize(h.ctx);
                     }
                 }
-                return Model::best(&hyps);
+                let best = Model::best(&hyps);
+                // The one-token-per-frame RNN-T beam can collapse on fast speech; keep greedy if beam lost most tokens.
+                let mut dec = Decoding::new(self, lang);
+                let g = self.greedy(enc, te, lang, &mut dec, 0);
+                return if best.len() * 2 < g.len() { g } else { best };
             }
             let mut dec = Decoding::new(self, lang);
             self.greedy(enc, te, lang, &mut dec, 0)
@@ -2547,6 +2612,7 @@ pub struct Stream<'m> {
     pub keep_enc: bool,
     pub enc: Vec<f32>,
     zap_feats: Vec<f32>, // sliding fbank window for Zapformer live streaming
+    zap_emitted: usize,  // total Zapformer encoder frames emitted so far
 }
 
 impl<'m> Stream<'m> {
@@ -2587,6 +2653,7 @@ impl<'m> Stream<'m> {
             keep_enc: false,
             enc: Vec::new(),
             zap_feats: Vec::new(),
+            zap_emitted: 0,
         }
     }
 
@@ -2655,7 +2722,8 @@ impl<'m> Stream<'m> {
             let nf = self.zap_feats.len() / BINS;
             let (enc, te) = z.encode(&self.zap_feats, nf, &m.lang_vec[self.lang], m.chunk, m.left);
             let out_step = (m.chunk / 2).max(1);
-            let take = out_step.min(te);
+            // On chunk 0, emit all `te` frames instead of dropping the leading 80 ms.
+            let take = if self.chunks == 0 { te } else { out_step.min(te) };
             if take == 0 {
                 return Vec::new();
             }
@@ -2664,7 +2732,8 @@ impl<'m> Stream<'m> {
             if self.keep_enc {
                 self.enc.extend_from_slice(slice);
             }
-            let frame0 = (self.chunks * out_step) as u32;
+            let frame0 = self.zap_emitted as u32;
+            self.zap_emitted += take;
             return m.greedy(slice, take, self.lang, &mut self.dec, frame0);
         }
         let Some(emb) = &m.embed else {
@@ -2761,6 +2830,44 @@ mod tests {
         bad.extend_from_slice(&0u32.to_le_bytes()); // text
         bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
         bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
+        assert!(Model::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn zero_first_dim_shape_is_err_not_panic() {
+        let mut bad = b"TZF1".to_vec();
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        bad.extend_from_slice(&12u32.to_le_bytes());
+        for (k, v) in [
+            ("left_context", 0i32),
+            ("chunk", 16),
+            ("context", 6),
+            ("n_stacks", 1),
+            ("pos_dim", 2),
+            ("encoder_dim.0", 4),
+            ("num_encoder_layers.0", 1),
+            ("downsampling_factor.0", 1),
+            ("num_heads.0", 1),
+            ("query_head_dim.0", 1),
+            ("pos_head_dim.0", 1),
+            ("cnn_module_kernel.0", 1),
+        ] {
+            push_str(&mut bad, k);
+            bad.extend_from_slice(&v.to_le_bytes());
+        }
+        bad.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut bad, "encoder.encoders.0.layers.0.self_attn_weights.in_proj.weight");
+        bad.push(4);
+        for d in [0u32, u32::MAX, u32::MAX, u32::MAX] {
+            bad.extend_from_slice(&d.to_le_bytes());
+        }
+        while bad.len() % 4 != 0 {
+            bad.push(0);
+        }
+        bad.extend_from_slice(&0u32.to_le_bytes());
         assert!(Model::from_bytes(&bad).is_err());
     }
 }

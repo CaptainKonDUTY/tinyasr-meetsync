@@ -24,7 +24,7 @@ struct Node {
     edges: Vec<(u32, u16)>, // sorted by token id
     fail: u16,
     pending: f32, // uncommitted bonus along current partial prefix (0 at root and at complete-match nodes)
-    output: f32,  // bonus committed when entering this node (non-zero at complete-match nodes)
+    output: f32,  // bonus committed when entering this node (its phrase, or a shorter one inside it, is complete)
 }
 
 /// Compact Aho-Corasick context graph over BPE token IDs for one language.
@@ -36,22 +36,24 @@ pub struct ContextGraph {
 }
 
 impl ContextGraph {
-    /// Build a context graph from raw prioritized text sources `(text, weight)` using `pieces` and `allowed_ids`.
+    /// Build a context graph from raw prioritized text sources `(text, weight)` using `pieces` and `vocabs` (see [`BpeEncoder`]).
     /// Returns `None` if no biasable phrases are extracted.
-    pub fn from_sources(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], score: f32) -> Option<Self> {
-        let phrases = extract_phrases(pieces, allowed_ids, sources, MAX_PHRASES);
+    pub fn from_sources(pieces: &[String], vocabs: &[Vec<u32>], sources: &[(&str, f32)], score: f32) -> Option<Self> {
+        let phrases = extract_phrases(pieces, vocabs, sources, MAX_PHRASES);
         if phrases.is_empty() {
             return None;
         }
         let refs: Vec<&str> = phrases.iter().map(|s| s.as_str()).collect();
-        Self::from_phrases(pieces, allowed_ids, &refs, score)
+        Self::from_phrases(pieces, vocabs, &refs, score)
     }
 
-    /// Build a context graph from explicit phrases using `pieces` and `allowed_ids`.
-    /// Returns `None` if none of the phrases encode into >= 2 valid tokens.
-    pub fn from_phrases(pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32) -> Option<Self> {
+    /// Build a context graph from explicit phrases using `pieces` and `vocabs` (see [`BpeEncoder`]).
+    /// Unlike [`Self::from_sources`], explicit phrases that encode to a single BPE token
+    /// (short acronyms, proper nouns, fillers) are kept: the caller named them on purpose.
+    /// Returns `None` if none of the phrases encode into 1..=12 valid tokens.
+    pub fn from_phrases(pieces: &[String], vocabs: &[Vec<u32>], phrases: &[&str], score: f32) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
-        let bpe = BpeEncoder::new(pieces, allowed_ids);
+        let bpe = BpeEncoder::new(pieces, vocabs);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
         for &raw in phrases.iter().take(MAX_PHRASES * 2) {
             let trimmed = raw.trim();
@@ -69,9 +71,13 @@ impl ContextGraph {
             if titled != trimmed && titled != lower {
                 variants.push(titled);
             }
+            // A capital inside a word (YouTube) is intentional.
+            if trimmed.split_whitespace().any(|w| ortho_flags(w, false).1) {
+                variants.truncate(1);
+            }
             for v in variants {
                 if let Some(ids) = bpe.encode_phrase(&v) {
-                    if ids.len() >= 2 && ids.len() <= 12 && !seqs.contains(&ids) {
+                    if !ids.is_empty() && ids.len() <= 12 && !seqs.contains(&ids) {
                         seqs.push(ids);
                     }
                 }
@@ -88,17 +94,19 @@ impl ContextGraph {
         let mut nodes = vec![Node { edges: Vec::new(), fail: 0, pending: 0.0, output: 0.0 }];
         let mut is_end = vec![false];
 
-        // 1. Insert all sequences into trie.
+        // 1. Insert all sequences into trie; skip marking is_end if truncated at u16::MAX.
         for seq in seqs {
             if seq.is_empty() {
                 continue;
             }
             let mut cur = 0usize;
+            let mut truncated = false;
             for &tok in seq {
                 if let Some(&(_, next)) = nodes[cur].edges.iter().find(|&&(t, _)| t == tok) {
                     cur = next as usize;
                 } else {
                     if nodes.len() >= u16::MAX as usize {
+                        truncated = true;
                         break;
                     }
                     let next = nodes.len() as u16;
@@ -108,7 +116,9 @@ impl ContextGraph {
                     cur = next as usize;
                 }
             }
-            is_end[cur] = true;
+            if !truncated {
+                is_end[cur] = true;
+            }
         }
 
         for n in &mut nodes {
@@ -116,6 +126,10 @@ impl ContextGraph {
         }
 
         // 2. BFS: compute pending/output scores and Aho-Corasick failure links.
+        // `open[n]`: which tokens of the path to n are in no complete phrase yet (their bonus is pending);
+        // `ends[n]`: length of the longest phrase that ends at n, n's own or one inside its path (failure links).
+        let mut open: Vec<Vec<bool>> = vec![Vec::new(); nodes.len()];
+        let mut ends = vec![0usize; nodes.len()];
         let mut q = VecDeque::new();
         let root_edges = nodes[0].edges.clone();
         for &(_, child) in &root_edges {
@@ -124,9 +138,11 @@ impl ContextGraph {
             if is_end[c] {
                 nodes[c].output = score;
                 nodes[c].pending = 0.0;
+                ends[c] = 1;
             } else {
                 nodes[c].pending = score;
             }
+            open[c] = vec![!is_end[c]];
             q.push_back(c);
         }
 
@@ -135,18 +151,21 @@ impl ContextGraph {
             let u_edges = nodes[u].edges.clone();
             for &(tok, child) in &u_edges {
                 let c = child as usize;
-                if is_end[c] {
-                    nodes[c].output = u_pending + score;
-                    nodes[c].pending = 0.0;
-                } else {
-                    nodes[c].pending = u_pending + score;
-                }
                 let mut f = nodes[u].fail as usize;
                 while f != 0 && find_edge(&nodes[f].edges, tok).is_none() {
                     f = nodes[f].fail as usize;
                 }
                 let fail_target = find_edge(&nodes[f].edges, tok).unwrap_or(0);
                 nodes[c].fail = fail_target;
+                // A token's bonus is committed once, with the first phrase that completes over it.
+                let mut path = open[u].clone();
+                path.push(true);
+                ends[c] = if is_end[c] { path.len() } else { ends[fail_target as usize] };
+                let inside = path.len() - ends[c];
+                path[inside..].fill(false);
+                nodes[c].pending = path.iter().filter(|&&o| o).count() as f32 * score;
+                nodes[c].output = u_pending + score - nodes[c].pending;
+                open[c] = path;
                 q.push_back(c);
             }
         }
@@ -223,83 +242,52 @@ fn find_edge(edges: &[(u32, u16)], tok: u32) -> Option<u16> {
     }
 }
 
-/// Optimal SentencePiece BPE encoder (minimum pieces, tie-broken by lowest piece-ID sum = highest
-/// training frequency) restricted to one language's allowed token IDs.
+/// SentencePiece BPE encoder: gives the tokens the model itself writes a word in. These are often not the fewest that
+/// spell it, and a bonus on any others never applies. `vocabs`: the token IDs to use, the first set that can write the
+/// word wins ([`crate::model::Model::spelling`]).
 struct BpeEncoder<'a> {
     pieces: &'a [String],
-    allowed: Vec<u32>,
+    vocabs: Vec<Vec<u32>>, // each sorted by piece text
     vocab_size: usize,
 }
 
 impl<'a> BpeEncoder<'a> {
-    fn new(pieces: &'a [String], allowed_ids: &[u32]) -> Self {
-        let mut allowed: Vec<u32> = allowed_ids
-            .iter()
-            .copied()
-            .filter(|&id| {
-                id != 0
-                    && id != crate::text::EOU_TOKEN
-                    && pieces.get(id as usize).is_some_and(|p| !p.is_empty() && !p.starts_with('<'))
-            })
-            .collect();
-        allowed.sort_unstable();
-        allowed.dedup();
-        BpeEncoder { pieces, allowed, vocab_size: pieces.len().max(1) }
+    fn new(pieces: &'a [String], vocabs: &[Vec<u32>]) -> Self {
+        let text = |id: u32| {
+            let p = pieces.get(id as usize)?;
+            (id != 0 && id != crate::text::EOU_TOKEN && !p.is_empty() && !p.starts_with('<')).then_some(p.as_str())
+        };
+        let sorted = |ids: &Vec<u32>| {
+            let mut ids: Vec<u32> = ids.iter().copied().filter(|&id| text(id).is_some()).collect();
+            ids.sort_unstable_by_key(|&id| (text(id), id));
+            ids
+        };
+        BpeEncoder { pieces, vocabs: vocabs.iter().map(sorted).collect(), vocab_size: pieces.len().max(1) }
     }
 
-    /// Encode a single word (prepends SentencePiece `▁`) using DP to find the minimum-piece,
-    /// highest-frequency segmentation. Returns `None` if any byte cannot be covered.
+    /// Encode a single word (prepends SentencePiece `▁`) in the first vocabulary that has all its characters, or `None`.
     fn encode_word(&self, word: &str) -> Option<Vec<u32>> {
-        if word.is_empty() {
+        if word.is_empty() || word.chars().nth(200).is_some() {
             return None;
         }
         let mut s = String::with_capacity(word.len() + 3);
         s.push('▁');
         s.push_str(word);
-        let n = s.len();
-        // dp[i] = (piece_count, piece_id_sum, prev_byte_pos, piece_id)
-        let mut dp: Vec<(usize, u64, usize, u32)> = vec![(usize::MAX, u64::MAX, 0, 0); n + 1];
-        dp[0] = (0, 0, 0, 0);
-        for pos in 0..n {
-            let (cnt, sum, _, _) = dp[pos];
-            if cnt == usize::MAX {
-                continue;
-            }
-            let Some(rem) = s.get(pos..) else {
-                continue;
-            };
-            for &id in &self.allowed {
-                let Some(p) = self.pieces.get(id as usize) else {
-                    continue;
-                };
-                let plen = p.len();
-                if plen == 0 || plen > rem.len() || !rem.starts_with(p.as_str()) {
-                    continue;
-                }
-                let next = pos + plen;
-                let ncnt = cnt + 1;
-                let nsum = sum.saturating_add(id as u64);
-                let cur = dp[next];
-                if ncnt < cur.0 || (ncnt == cur.0 && nsum < cur.1) {
-                    dp[next] = (ncnt, nsum, pos, id);
-                }
-            }
+        self.vocabs.iter().find_map(|ids| self.merge(ids, &s))
+    }
+
+    /// BPE: from single characters, join the two neighbours that make the piece with the lowest ID (the earliest merge
+    /// of the training) until no two make one.
+    fn merge(&self, ids: &[u32], s: &str) -> Option<Vec<u32>> {
+        let id = |piece: &str| {
+            let i = ids.partition_point(|&id| self.pieces[id as usize].as_str() < piece);
+            ids.get(i).copied().filter(|&id| self.pieces[id as usize] == piece)
+        };
+        let mut cuts: Vec<usize> = s.char_indices().map(|(i, _)| i).chain([s.len()]).collect();
+        while let Some((_, k)) = (1..cuts.len() - 1).filter_map(|k| Some((id(&s[cuts[k - 1]..cuts[k + 1]])?, k))).min() {
+            cuts.remove(k);
         }
-        if dp[n].0 == usize::MAX {
-            return None;
-        }
-        let mut out = Vec::with_capacity(dp[n].0);
-        let mut cur = n;
-        while cur > 0 {
-            let (_, _, prev, id) = dp[cur];
-            out.push(id);
-            if prev >= cur {
-                return None;
-            }
-            cur = prev;
-        }
-        out.reverse();
-        Some(out)
+        cuts.windows(2).map(|w| id(&s[w[0]..w[1]])).collect()
     }
 
     /// Encode a single word or multi-word phrase (space-separated).
@@ -317,11 +305,11 @@ impl<'a> BpeEncoder<'a> {
 ///
 /// Drops common words that encode to a single BPE token (meaning the model already knows them well),
 /// URLs, emails, pure numbers, short (<3 char) tokens, and unpronounceable strings.
-pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], max_phrases: usize) -> Vec<String> {
+pub fn extract_phrases(pieces: &[String], vocabs: &[Vec<u32>], sources: &[(&str, f32)], max_phrases: usize) -> Vec<String> {
     if max_phrases == 0 || sources.is_empty() || pieces.is_empty() {
         return Vec::new();
     }
-    let bpe = BpeEncoder::new(pieces, allowed_ids);
+    let bpe = BpeEncoder::new(pieces, vocabs);
     let mut best: Vec<(String, String, f32)> = Vec::new(); // (lower_key, display_form, score)
 
     let mut add_cand = |key: String, display: String, score: f32| {
@@ -465,6 +453,10 @@ fn ortho_flags(s: &str, mid_sentence: bool) -> (bool, bool, bool) {
 fn to_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
+        if c == 'İ' {
+            out.push('i'); // avoid stray U+0307 combining dot above
+            continue;
+        }
         for lc in c.to_lowercase() {
             out.push(lc);
         }
@@ -520,20 +512,48 @@ mod tests {
         assert!(total_eof_partial.abs() < 1e-5, "expected 0.0 at EOF, got {total_eof_partial}");
     }
 
+    /// A phrase inside a longer one keeps its bonus when the longer one is abandoned; no token is counted twice.
+    #[test]
+    fn phrase_inside_an_abandoned_longer_one() {
+        let cg = ContextGraph::from_token_seqs(&[vec![10, 20, 30, 40], vec![20, 30], vec![20, 30, 50]], 64, 1.0);
+        let total = |seq: &[u32]| {
+            let (s, sum) = seq.iter().fold((0, 0.0), |(s, sum), &id| {
+                let (n, d) = cg.step(s, id);
+                (n, sum + d)
+            });
+            sum + cg.finalize(s)
+        };
+        assert_eq!(total(&[5, 20, 30, 9]), 2.0);
+        assert_eq!(total(&[10, 20, 30, 9]), 2.0);
+        assert_eq!(total(&[10, 20, 30]), 2.0);
+        assert_eq!(total(&[10, 20, 30, 40]), 4.0);
+        assert_eq!(total(&[10, 20, 30, 50]), 3.0);
+        assert_eq!(total(&[10, 20, 9]), 0.0);
+    }
+
+    #[test]
+    fn turkish_dotted_i_lowercases_cleanly() {
+        assert_eq!(to_lower("İstanbul"), "istanbul");
+        assert_eq!(to_lower("İrem"), "irem");
+    }
+
     #[test]
     fn bpe_filter_drops_common_single_piece_words() {
-        let pieces: Vec<String> = vec![
-            "<blk>", "▁the", "▁channel", "▁official", "▁hello", "▁video",
-            "▁t", "iny", "as", "r", "▁z", "ap", "<eou>", "form", "er",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        let mut pieces = vec![String::from("<blk>")];
+        for p in ["▁the", "▁channel", "▁official", "▁hello", "▁video", "▁t", "iny", "as", "r", "▁z", "ap", "form", "er"] {
+            for (i, c) in p.char_indices() {
+                if pieces.len() == crate::text::EOU_TOKEN as usize {
+                    pieces.push("<eou>".into());
+                }
+                pieces.push(p[..i + c.len_utf8()].into());
+            }
+        }
+        pieces.extend("aefhilmnoprsty".chars().map(String::from));
+        let vocabs = [(1..pieces.len() as u32).collect()];
 
         let extracted = extract_phrases(
             &pieces,
-            &allowed,
+            &vocabs,
             &[
                 ("TinyASR", 2.0),
                 ("hello the official channel video about Zapformer https://t.me/test добрый", 1.0),
@@ -548,12 +568,74 @@ mod tests {
     }
 
     #[test]
+    fn from_phrases_keeps_single_token_hotwords() {
+        // In a trained SentencePiece vocab, every piece is formed by merging shorter prefixes down to single chars.
+        let pieces: Vec<String> = [
+            "<blk>", "▁um", "▁okay", "▁the", "▁channel",
+            "▁u", "▁o", "▁ok", "▁oka", "▁t", "▁th", "▁c", "<eou>", "▁ch", "▁cha", "▁chan", "▁chann", "▁channe",
+            "▁", "u", "m", "o", "k", "a", "y", "t", "h", "e", "c", "n", "l",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let vocabs = [(1..pieces.len() as u32).collect()];
+
+        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["um"], 1.5)
+            .expect("single-token hotword should build a graph");
+        let (s1, d1) = cg.step(0, 1);
+        let (s2, d2) = cg.step(s1, 99);
+        assert!((d1 - 1.5).abs() < 1e-5, "got {d1}");
+        assert!(d2.abs() < 1e-5 && cg.finalize(s2).abs() < 1e-5);
+
+        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["um", "um okay"], 1.5).unwrap();
+        let (s1, d1) = cg.step(0, 1);
+        let (s2, d2) = cg.step(s1, 2);
+        assert!((d1 + d2 - 3.0).abs() < 1e-5, "got {}", d1 + d2);
+        let (_, d3) = cg.step(s2, 99);
+        assert!(d3.abs() < 1e-5);
+    }
+
+    #[test]
+    fn from_sources_still_drops_common_single_token_words() {
+        let pieces: Vec<String> = [
+            "<blk>", "▁um", "▁the", "▁channel",
+            "▁u", "▁t", "▁th", "▁c", "▁ch", "▁cha", "▁chan", "▁chann", "<eou>", "▁channe",
+            "▁", "u", "m", "t", "h", "e", "c", "a", "n", "l",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let vocabs = [(1..pieces.len() as u32).collect()];
+        let bpe = BpeEncoder::new(&pieces, &vocabs);
+        assert_eq!(bpe.encode_word("um"), Some(vec![1]));
+        assert_eq!(bpe.encode_word("the"), Some(vec![2]));
+        assert_eq!(bpe.encode_word("channel"), Some(vec![3]));
+        assert!(ContextGraph::from_sources(&pieces, &vocabs, &[("um the channel", 1.0)], 1.5).is_none());
+    }
+
+    #[test]
+    fn a_name_with_a_capital_inside_is_biased_only_as_given() {
+        let pieces = ["<blk>", "▁", "Y", "y", "o", "u", "T", "t", "b", "e"].map(String::from);
+        let bonus = |phrase: &str, word: &str| {
+            let cg = ContextGraph::from_phrases(&pieces, &[(1..10).collect()], &[phrase], 1.0).unwrap();
+            let ids = BpeEncoder::new(&pieces, &[(1..10).collect()]).encode_word(word).unwrap();
+            let (state, sum) = ids.iter().fold((0, 0.0), |(state, sum), &id| {
+                let (next, d) = cg.step(state, id);
+                (next, sum + d)
+            });
+            sum + cg.finalize(state)
+        };
+        assert_eq!(["YouTube", "Youtube", "youtube"].map(|w| bonus("YouTube", w)), [8.0, 0.0, 0.0]);
+        assert_eq!(["YouTube", "Youtube", "youtube"].map(|w| bonus("youtube", w)), [0.0, 8.0, 8.0]);
+    }
+
+    #[test]
     fn context_never_panics_on_arbitrary_utf8_and_edge_cases() {
         let pieces: Vec<String> = vec!["<blk>", "▁a", "b", "▁д", "о", "б", "р", "ы", "й"]
             .into_iter()
             .map(String::from)
             .collect();
-        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        let vocabs = [(1..pieces.len() as u32).collect()];
         let nasty = [
             "",
             " ",
@@ -568,12 +650,11 @@ mod tests {
             "a_b_c 1234567890 ---...!!!",
         ];
         for s in nasty {
-            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, 2.0), (s, 1.0)], f32::NAN);
-            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, -1.0)], f32::INFINITY);
-            let _ = ContextGraph::from_phrases(&pieces, &allowed, &[s], 0.0);
+            let _ = ContextGraph::from_sources(&pieces, &vocabs, &[(s, 2.0), (s, 1.0)], f32::NAN);
+            let _ = ContextGraph::from_sources(&pieces, &vocabs, &[(s, -1.0)], f32::INFINITY);
+            let _ = ContextGraph::from_phrases(&pieces, &vocabs, &[s], 0.0);
         }
-        if let Some(cg) = ContextGraph::from_phrases(&pieces, &allowed, &["добрый"], 1.5) {
-            // Out-of-bounds state and token IDs must never panic.
+        if let Some(cg) = ContextGraph::from_phrases(&pieces, &vocabs, &["добрый"], 1.5) {
             let _ = cg.step(u16::MAX, u32::MAX);
             let _ = cg.delta(u16::MAX, u32::MAX);
             let _ = cg.finalize(u16::MAX);
@@ -581,17 +662,23 @@ mod tests {
     }
 
     #[test]
-    fn dp_bpe_finds_minimum_piece_segmentation() {
-        // Greedy longest-match on "Aviasales" would pick "▁Avia" + "s" + "a" + "l" + "e" + "s" (6 pieces),
-        // or "▁Avias" + "a" + "l" + "e" + "s" (5 pieces), whereas DP finds "▁Avia" + "sales" (2 pieces)!
-        let pieces: Vec<String> = vec![
-            "<blk>", "▁Avias", "▁Avia", "sales", "a", "l", "e", "s",
+    fn a_word_is_spelled_by_merges_not_in_the_fewest_pieces() {
+        let pieces = [
+            "<blk>", "▁", "▁a", "re", "er", "en", "ent", "ad", "ere", "nt", "her", "▁ad", "<eou>", "he", "ren",
+            "e", "t", "a", "n", "h", "r", "d",
         ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
-        let bpe = BpeEncoder::new(&pieces, &allowed);
-        assert_eq!(bpe.encode_word("Aviasales"), Some(vec![2, 3]));
+        .map(String::from);
+        let bpe = BpeEncoder::new(&pieces, &[(1..pieces.len() as u32).collect()]);
+        let spelled = bpe.encode_word("adherent").unwrap();
+        assert_eq!(spelled.iter().map(|&id| pieces[id as usize].as_str()).collect::<Vec<_>>(), ["▁ad", "h", "ere", "nt"]);
+        assert_eq!(bpe.encode_word("adhérent"), None);
+        assert_eq!(bpe.encode_word(&"ad".repeat(5000)), None);
+    }
+
+    #[test]
+    fn a_word_is_spelled_in_the_first_vocabulary_that_has_its_letters() {
+        let pieces = ["<blk>", "▁", "▁m", "▁ma", "m", "a", "r", "k", "w", "ar", "▁m", "m", "<eou>", "a", "r"].map(String::from);
+        let bpe = BpeEncoder::new(&pieces, &[vec![1, 9, 10, 11, 13, 14], (1..15).collect()]);
+        assert_eq!(bpe.encode_phrase("mar wk"), Some(vec![10, 9, 1, 8, 7]));
     }
 }

@@ -48,6 +48,39 @@ pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
     out
 }
 
+/// A letter of a script written without spaces between words: Thai, Lao, Myanmar, Khmer, and [`wide`] without Hangul.
+fn unspaced(c: char) -> bool {
+    let spaced = matches!(c, '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}');
+    c.is_alphabetic() && (matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}') || wide(c) && !spaced)
+}
+
+/// A vowel or tone sign of such a script: written after its consonant, never first.
+fn sign(c: char) -> bool {
+    matches!(c, '\u{0E30}'..='\u{0E3A}' | '\u{0E45}'..='\u{0E4E}' | '\u{0EB0}'..='\u{0EBD}' | '\u{0EC6}'..='\u{0ECE}'
+        | '\u{102B}'..='\u{103E}' | '\u{1056}'..='\u{1059}' | '\u{105E}'..='\u{1060}' | '\u{1062}'..='\u{1064}'
+        | '\u{1067}'..='\u{106D}' | '\u{1071}'..='\u{1074}' | '\u{1082}'..='\u{108D}' | '\u{17B4}'..='\u{17D3}')
+}
+
+/// The words that start at `t0` (s) or later: what is left of a re-decode without its left context. In a script
+/// written without spaces a "word" can be a whole phrase that starts in the left context and goes on after it: that
+/// one is cut at its first token from `t0` on, instead of being dropped with everything it says after `t0`.
+pub fn since(ws: Vec<W>, t0: f64) -> Vec<W> {
+    let cut = |w: W| {
+        if w.t >= t0 {
+            return Some(w);
+        }
+        let &(b, t) = w.ts.iter().find(|&&(b, t)| {
+            let (p, c) = (w.w[..b].chars().next_back(), w.w[b..].chars().next());
+            t >= t0
+                && c.is_some_and(|c| c.is_alphanumeric() && !sign(c) && (unspaced(c) || p.is_some_and(unspaced)))
+                && p != Some('\u{17D2}') // a Khmer subscript follows
+        })?;
+        let ts = w.ts.iter().filter(|x| x.0 >= b).map(|x| (x.0 - b, x.1)).collect();
+        Some(W { w: w.w[b..].into(), t, ts, join: true, ..w })
+    };
+    ws.into_iter().filter_map(cut).collect()
+}
+
 /// Timed units inside words, as the model file says for the language ([`Units`]): whole words; one per character
 /// (Chinese: [`char_units`]); or Khmer syllables. Khmer writes no spaces inside a phrase, so a "word" can be a whole
 /// phrase: split each word with Khmer letters into syllables, each timed by the tokens it falls in. First clusters (a consonant or independent vowel with its coeng
@@ -219,11 +252,12 @@ pub fn heard_until(w: &mut W, t: f64) {
 /// How late the transducer writes a word after its sound (s): measured on FLEURS against the speech's own starts and ends.
 const LAG: f64 = 0.32;
 
-/// Ends a sentence: . ? ! … (Khmer ។, Persian ؟) or one of the language's own ends from the model file
-/// ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote.
+/// Ends a sentence: . ? ! … (Khmer ។, Persian ؟, Bengali and Punjabi ।, Burmese ။, Armenian ։, Japanese 。) or one of
+/// the language's own ends from the model file ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote,
+/// parenthesis, bracket, or bidi/ZWNJ mark.
 pub fn is_end(w: &str, lang: &LangInfo) -> bool {
-    let w = w.strip_suffix(['"', '»']).unwrap_or(w);
-    w.ends_with(['.', '?', '!', '…', '។', '؟']) || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
+    let w = w.trim_end_matches(['"', '»', '”', '’', '\'', ')', '）', ']', '}', '›', '」', '』', '》', '】', '〉', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}']);
+    w.ends_with(['.', '?', '!', '…', '។', '؟', '।', '။', '։', '。']) || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
 }
 
 /// The full stop a sentence gets when the model wrote none (the language's, from the model file).
@@ -240,10 +274,9 @@ pub fn show_quotes(w: String, lang: &crate::model::LangInfo) -> String {
     }
 }
 
-/// Without trailing , ; : — – - (Persian ، ؛) or the language's own marks from the model file ("lang.K.trim",
-/// Chinese ，、；：).
+/// Without trailing , ; : U+2014 U+2013 - (Persian ، ؛) or bidi/ZWNJ marks or the language's own marks from the model file.
 pub fn trim_trail<'a>(w: &'a str, lang: &LangInfo) -> &'a str {
-    w.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '،' | '؛') || lang.trim.contains(c))
+    w.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '\u{2014}' | '\u{2013}' | '-' | '،' | '؛' | '\u{200c}' | '\u{200d}' | '\u{200e}' | '\u{200f}') || lang.trim.contains(c))
 }
 
 /// The first letter in upper case (not after a digit: "20th").
@@ -268,6 +301,9 @@ pub fn norm(w: &str) -> String {
 /// the wrong direction, so the direction comes from the position first: a mark in front of a word opens, one after it
 /// closes; then unmatched marks are dropped.
 pub fn balance_quotes(ws: Vec<W>) -> Vec<W> {
+    if !ws.iter().any(|w| w.w.contains(['«', '»'])) {
+        return ws;
+    }
     let edge = |s: &str, front: bool| -> usize {
         // bytes of the leading (front) or trailing run of non-letters / non-digits
         if front {
@@ -341,6 +377,37 @@ mod tests {
         let mut zh = LangInfo::new("zh");
         zh.ends = "。？！".into();
         zh.trim = "，、；：".into();
-        assert!(is_end("好的。", &zh) && !is_end("好的。", &ru) && trim_trail("然后，", &zh) == "然后");
+        assert!(is_end("好的。", &zh) && !is_end("好的！", &ru) && trim_trail("然后，", &zh) == "然后");
+        assert!(is_end("done.’", &ru) && is_end("done.)", &ru) && is_end("done.]", &ru));
+        assert!(is_end("終わり。」", &ru) && is_end("です。", &LangInfo::new("ja")));
+        assert!(is_end("سلام.\u{200c}", &ru));
+        assert_eq!(trim_trail("سلام،\u{200c}", &ru), "سلام");
+    }
+
+    #[test]
+    fn own_full_stops() {
+        for (code, w) in [("bn", "ভালো।"), ("pa", "ਹੈ।"), ("my", "တယ်။"), ("hy", "է։"), ("ja", "です。")] {
+            assert!(is_end(w, &LangInfo::new(code)), "{code}");
+        }
+    }
+
+    #[test]
+    fn since_cuts_an_unspaced_phrase() {
+        let w = |p: [&str; 3]| W {
+            w: p.concat(), t: 1.0, te: 2.0, tw: 2.0,
+            ts: alloc::vec![(0, 1.0), (p[0].len(), 1.6), (p[0].len() + p[1].len(), 2.0)], ..W::default()
+        };
+        let left = |p, t0| since(alloc::vec![w(p)], t0).pop().map(|w| (w.w, w.t, w.join));
+        assert_eq!(left(["แล้ว", "ลูก", "เห็บ"], 1.5), Some(("ลูกเห็บ".into(), 1.6, true)));
+        assert_eq!(left(["我", "哋", "去"], 1.9), Some(("去".into(), 2.0, true)));
+        assert_eq!(left(["今日", "天気", "です"], 1.5), Some(("天気です".into(), 1.6, true)));
+        assert_eq!(left(["我", "哋", "去"], 0.9), Some(("我哋去".into(), 1.0, false)));
+        assert_eq!(left(["我", "哋", "去"], 2.1), None);
+        assert_eq!(left(["ก", "ิน", "ข้าว"], 1.5), Some(("ข้าว".into(), 2.0, true)));
+        assert_eq!(left(["我", "哋", "。"], 1.9), None);
+        assert_eq!(left(["spa", "zier", "en"], 1.5), None);
+        assert_eq!(left(["안", "녕", "하"], 1.5), None);
+        let u = units(since(alloc::vec![w(["我", "哋", "去"])], 1.5), Units::Char);
+        assert_eq!(u.iter().map(|w| (w.w.as_str(), w.t)).collect::<Vec<_>>(), [("哋", 1.6), ("去", 2.0)]);
     }
 }

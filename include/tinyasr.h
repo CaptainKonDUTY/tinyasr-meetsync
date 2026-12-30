@@ -150,6 +150,9 @@ const char *tinyasr_session_lang(const tinyasr_session *s); /* the model's code 
  * score <= 0 uses the default (1.5). Passing all NULL/empty clears biasing. */
 void tinyasr_session_set_context(tinyasr_session *s, const char *title, const char *description,
                                  const char *caption, float score);
+/* Explicit hotword phrase biasing (phrases: array of count NUL-terminated UTF-8 strings; single-token phrases kept).
+ * Passing NULL or count == 0 clears biasing. score <= 0 uses the default. */
+void tinyasr_session_set_context_phrases(tinyasr_session *s, const char *const *phrases, size_t count, float score);
 void tinyasr_session_free(tinyasr_session *s);
 
 /* A recorded file, fed in chunks (16 kHz mono float; lang (exactly one), beam and err as for sessions): only the full-context pass,
@@ -160,6 +163,16 @@ void tinyasr_session_free(tinyasr_session *s);
 tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const char *lang, uint32_t beam, char *err, size_t err_len);
 void tinyasr_file_set_context(tinyasr_file *f, const char *title, const char *description,
                               const char *caption, float score);
+void tinyasr_file_set_context_phrases(tinyasr_file *f, const char *const *phrases, size_t count, float score);
+/* Direct full-context decode of a pre-segmented 16 kHz mono float utterance WITHOUT running Silero VAD.
+ * Pads with short leading and trailing silence internally and shifts word timestamps back to the input.
+ * phrases/phrase_count/context_score are optional (pass NULL, 0, 0.0f for no biasing).
+ * Returns a heap-allocated UTF-8 JSON array of {"text","start","end"(,"join":true)} words; release with
+ * tinyasr_free_string(). Returns NULL on error (reason in err). */
+char *tinyasr_decode_pcm(const tinyasr_models *m, const char *lang, const float *pcm, size_t n, uint32_t beam,
+                         const char *const *phrases, size_t phrase_count, float context_score,
+                         char *err, size_t err_len);
+void tinyasr_free_string(char *s);
 void tinyasr_file_push(tinyasr_file *f, const float *pcm, size_t n);
 void tinyasr_file_finish(tinyasr_file *f);
 const char *tinyasr_file_lang(const tinyasr_file *f);

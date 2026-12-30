@@ -57,6 +57,16 @@ unsafe fn put_err(e: &str, err: *mut c_char, err_len: usize) {
     }
 }
 
+/// Collect up to `count` non-empty UTF-8 phrase pointers from C.
+/// # Safety: `phrases` is null (returns empty) or points to `count` valid NUL-terminated C string pointers.
+unsafe fn collect_phrases<'a>(phrases: *const *const c_char, count: usize) -> Vec<&'a str> {
+    if phrases.is_null() || count == 0 {
+        return Vec::new();
+    }
+    let ptrs = unsafe { core::slice::from_raw_parts(phrases, count) };
+    ptrs.iter().map(|&p| unsafe { text(p) }).filter(|s| !s.trim().is_empty()).collect()
+}
+
 /// The model's NUL-terminated copy of a language code (lives as long as the models).
 fn lang_str(m: &Models, code: &str) -> *const c_char {
     m.asr.langs.iter().find(|l| l.code.eq_ignore_ascii_case(code)).map_or(core::ptr::null(), |l| l.code0.as_ptr() as *const c_char)
@@ -487,6 +497,21 @@ pub unsafe extern "C" fn tinyasr_session_set_context(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_session_set_context_phrases(
+    s: *mut CSession,
+    phrases: *const *const c_char,
+    count: usize,
+    score: f32,
+) {
+    // SAFETY: s is null or came from tinyasr_session_new; phrases is null or has count NUL-terminated UTF-8 pointers.
+    let Some(s) = (unsafe { s.as_mut() }) else {
+        return;
+    };
+    let list = unsafe { collect_phrases(phrases, count) };
+    s.s.set_context_phrases(&list, score);
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_free(s: *mut CSession) {
     if !s.is_null() {
         // SAFETY: s came from tinyasr_session_new.
@@ -532,6 +557,72 @@ pub unsafe extern "C" fn tinyasr_file_set_context(
     let (t, d, c) = unsafe { (text(title), text(description), text(caption)) };
     let sources = [(t, 2.0f32), (c, 1.3f32), (d, 1.0f32)];
     f.f.set_context(&sources, score);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_set_context_phrases(
+    f: *mut CFile,
+    phrases: *const *const c_char,
+    count: usize,
+    score: f32,
+) {
+    // SAFETY: f is null or came from tinyasr_file_new; phrases is null or has count NUL-terminated UTF-8 pointers.
+    let Some(f) = (unsafe { f.as_mut() }) else {
+        return;
+    };
+    let list = unsafe { collect_phrases(phrases, count) };
+    f.f.set_context_phrases(&list, score);
+}
+
+/// Direct full-context decode of a pre-segmented 16 kHz mono float utterance without running Silero VAD.
+/// Returns a heap-allocated NUL-terminated UTF-8 JSON array of words; free with `tinyasr_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_decode_pcm(
+    m: *const Models,
+    lang: *const c_char,
+    pcm: *const f32,
+    n: usize,
+    beam: u32,
+    phrases: *const *const c_char,
+    phrase_count: usize,
+    context_score: f32,
+    err: *mut c_char,
+    err_len: usize,
+) -> *mut c_char {
+    // SAFETY: m is null or came from tinyasr_load; pointers match caller's lengths.
+    let Some(m) = (unsafe { m.as_ref() }) else {
+        unsafe { put_err("null models", err, err_len) };
+        return core::ptr::null_mut();
+    };
+    let beam = if beam > 0 { beam as usize } else { crate::DEFAULT_BEAM };
+    let list = unsafe { collect_phrases(phrases, phrase_count) };
+    let audio = unsafe { samples(pcm, n) };
+    match m.decode_pcm(unsafe { text(lang) }, audio, beam, &list, context_score) {
+        Ok(ws) => {
+            let mut o = String::new();
+            words(&ws, &mut o);
+            match alloc::ffi::CString::new(o) {
+                Ok(c) => c.into_raw(),
+                Err(_) => {
+                    unsafe { put_err("output contained interior NUL", err, err_len) };
+                    core::ptr::null_mut()
+                }
+            }
+        }
+        Err(e) => {
+            unsafe { put_err(&e, err, err_len) };
+            core::ptr::null_mut()
+        }
+    }
+}
+
+/// Free a string returned by `tinyasr_decode_pcm`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_free_string(s: *mut c_char) {
+    if !s.is_null() {
+        // SAFETY: s came from alloc::ffi::CString::into_raw inside tinyasr_decode_pcm.
+        drop(unsafe { alloc::ffi::CString::from_raw(s) });
+    }
 }
 
 /// Append `n` samples (16 kHz mono float) to the file transcription.
@@ -617,5 +708,42 @@ mod tests {
             got,
             r#"[{"type":"commit","words":[{"text":"hi\u0009\"\\\n","start":0.00,"end":1.24,"join":true}]},{"type":"eou","at":12.34,"p":0.988}]"#
         );
+    }
+
+    #[test]
+    fn collect_phrases_handles_null_empty_and_whitespace() {
+        unsafe {
+            assert!(collect_phrases(core::ptr::null(), 3).is_empty());
+            let p1 = c"MeetSync".as_ptr();
+            let p2 = c"   ".as_ptr();
+            let p3 = core::ptr::null();
+            let p4 = c"TinyASR".as_ptr();
+            let arr = [p1, p2, p3, p4];
+            assert_eq!(collect_phrases(arr.as_ptr(), arr.len()), vec!["MeetSync", "TinyASR"]);
+            assert!(collect_phrases(arr.as_ptr(), 0).is_empty());
+        }
+    }
+
+    #[test]
+    fn decode_pcm_null_models_reports_err() {
+        let mut err = [0i8; 64];
+        let p = unsafe {
+            tinyasr_decode_pcm(
+                core::ptr::null(),
+                c"en".as_ptr(),
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null(),
+                0,
+                0.0,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(p.is_null());
+        let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_str().unwrap();
+        assert_eq!(msg, "null models");
+        unsafe { tinyasr_free_string(core::ptr::null_mut()) };
     }
 }

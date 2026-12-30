@@ -15,12 +15,14 @@ use alloc::vec::Vec;
 use crate::model::Token;
 
 use crate::session::{CAP, FR, PAD, SR, close, compress, longest_pause, open_end};
-use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, spans, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, since, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Models, Word};
 
 /// Frames of silence that end a sentence.
 const LONG: usize = 75;
+/// Frames of silence (1 s) kept before speech the VAD has not flagged yet in chunked file mode.
+const LEAD: usize = 25;
 /// Maximum left context frames a subsequent piece may request (4 s).
 const MAX_CTX: usize = (4 * SR / FR) as usize;
 
@@ -155,6 +157,7 @@ impl<'m> Transcription<'m> {
         let base_samp = self.base_frame * FR as usize;
         for f in self.base_frame + self.vf.len()..to {
             let end = (f + 1) * FR as usize;
+            let mut any_on = self.vad_in;
             while self.vad_done + CHUNK <= end {
                 let off = self.vad_done.saturating_sub(base_samp);
                 let Some(chunk) = self.audio.get(off..off + CHUNK) else {
@@ -162,9 +165,10 @@ impl<'m> Transcription<'m> {
                 };
                 let p = self.m.vad.chunk(&mut self.vad, chunk);
                 self.vad_in = p > vad_on || (self.vad_in && p > vad_off);
+                any_on |= self.vad_in;
                 self.vad_done += CHUNK;
             }
-            self.vf.push(self.vad_in);
+            self.vf.push(any_on);
         }
     }
 
@@ -270,14 +274,22 @@ impl Transcription<'_> {
         // silence added, no last words lost)
         let share = self.m.asr.has_head();
         loop {
-            let Some(first) = self.speech_from(self.open0) else {
-                if !self.audio_eof && self.ctx == 0 {
-                    // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
-                    self.open0 = n;
-                    self.eou_tried_to = 0;
-                    self.drain_old();
+            let first = match self.speech_from(self.open0) {
+                Some(first) => first,
+                // At finish, an audible tail the VAD never opened on (e.g. after an internal pause) is still decoded.
+                None if self.audio_eof && self.audio_slice(self.open0, n).iter().any(|s| s.abs() > 0.02) => self.open0,
+                None => {
+                    if self.audio_eof {
+                        // No more speech can follow, so trailing silence counts toward progress.
+                        self.open0 = n;
+                    } else if self.ctx == 0 {
+                        // Discard pure silence behind `open0`, keeping the last second so late VAD triggers don't clip speech onset.
+                        self.open0 = self.open0.max(n.saturating_sub(LEAD));
+                        self.eou_tried_to = 0;
+                        self.drain_old();
+                    }
+                    return None;
                 }
-                return None;
             };
             // the piece: up to 3 s of silence, at most CAP of audio from its first speech
             let cap_end = first + (CAP / FR) as usize;
@@ -342,11 +354,11 @@ impl Transcription<'_> {
             let tk: Vec<Token> = if map.is_empty() {
                 Vec::new()
             } else {
-                tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect()
+                tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)].max(0) as u32, ..*t }).collect()
             };
             // the left context's own words are dropped
             let o0 = (self.open0 as i64 * FR) as f64 / SR as f64 - 0.02;
-            let mut ws: Vec<W> = words(&self.m.asr.pieces, &tk, 0.0).into_iter().filter(|w| w.t >= o0).collect();
+            let mut ws = since(words(&self.m.asr.pieces, &tk, 0.0), o0);
             if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
                 heard_until(w, t);
             }
@@ -358,7 +370,7 @@ impl Transcription<'_> {
                             last.w = crate::compat::cat_char(trim_trail(&last.w, &self.m.asr.langs[self.lang]), end_mark(&self.m.asr.langs[self.lang]));
                         }
                     }
-                } else if last && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
+                } else if last && self.m.asr.has_head() && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
                     // the audio ends inside the sentence, with no mark or a plain full stop: the end-of-turn head (as
                     // live, on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
                     // finished, "..." if not
